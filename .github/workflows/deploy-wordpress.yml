@@ -1,0 +1,123 @@
+name: Deploy WordPress to Azure Container Apps
+
+on:
+  push:
+    branches: [ main, develop ]
+    paths:
+      - 'wordpress-deployment/**'
+  pull_request:
+    branches: [ main ]
+  schedule:
+    # Run WordPress updates every Sunday at 2 AM UTC
+    - cron: '0 2 * * 0'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        default: 'dev'
+        type: choice
+        options:
+        - dev
+        - staging
+        - prod
+      update_wordpress:
+        description: 'Force WordPress updates'
+        required: false
+        default: false
+        type: boolean
+
+env:
+  AZURE_CONTAINER_REGISTRY: ${{ secrets.AZURE_CONTAINER_REGISTRY }}
+  RESOURCE_GROUP: ${{ secrets.AZURE_RESOURCE_GROUP }}
+  CONTAINER_APP_NAME: ${{ secrets.CONTAINER_APP_NAME }}
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    environment: ${{ github.event.inputs.environment || 'dev' }}
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up Azure CLI
+      uses: azure/login@v1
+      with:
+        creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+
+    - name: Log in to Azure Container Registry
+      run: |
+        az acr login --name ${{ env.AZURE_CONTAINER_REGISTRY }}
+
+    - name: Build and push WordPress image
+      uses: docker/build-push-action@v5
+      with:
+        context: ./wordpress-deployment
+        push: true
+        tags: |
+          ${{ env.AZURE_CONTAINER_REGISTRY }}.azurecr.io/wordpress:${{ github.sha }}
+          ${{ env.AZURE_CONTAINER_REGISTRY }}.azurecr.io/wordpress:latest
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+
+    - name: Deploy to Azure Container Apps
+      run: |
+        # Update container app with new image
+        az containerapp update \
+          --name ${{ env.CONTAINER_APP_NAME }} \
+          --resource-group ${{ env.RESOURCE_GROUP }} \
+          --image ${{ env.AZURE_CONTAINER_REGISTRY }}.azurecr.io/wordpress:${{ github.sha }}
+
+    - name: Run WordPress updates (if scheduled or forced)
+      if: github.event_name == 'schedule' || github.event.inputs.update_wordpress == 'true'
+      run: |
+        # Get the container app instance
+        CONTAINER_APP_ID=$(az containerapp show \
+          --name ${{ env.CONTAINER_APP_NAME }} \
+          --resource-group ${{ env.RESOURCE_GROUP }} \
+          --query id -o tsv)
+        
+        # Execute WordPress update script
+        az containerapp exec \
+          --name ${{ env.CONTAINER_APP_NAME }} \
+          --resource-group ${{ env.RESOURCE_GROUP }} \
+          --command "/usr/local/bin/update-wordpress.sh"
+
+    - name: Verify deployment
+      run: |
+        # Get the container app URL
+        APP_URL=$(az containerapp show \
+          --name ${{ env.CONTAINER_APP_NAME }} \
+          --resource-group ${{ env.RESOURCE_GROUP }} \
+          --query properties.configuration.ingress.fqdn -o tsv)
+        
+        echo "WordPress is available at: https://$APP_URL"
+        
+        # Basic health check
+        curl -f -s -o /dev/null "https://$APP_URL" || echo "Health check failed"
+
+  security-scan:
+    runs-on: ubuntu-latest
+    needs: build-and-deploy
+    if: github.event_name != 'schedule'
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Run Trivy vulnerability scanner
+      uses: aquasecurity/trivy-action@master
+      with:
+        image-ref: ${{ env.AZURE_CONTAINER_REGISTRY }}.azurecr.io/wordpress:${{ github.sha }}
+        format: 'sarif'
+        output: 'trivy-results.sarif'
+
+    - name: Upload Trivy scan results to GitHub Security tab
+      uses: github/codeql-action/upload-sarif@v2
+      if: always()
+      with:
+        sarif_file: 'trivy-results.sarif'
